@@ -11,19 +11,44 @@ import numpy as np
 import nibabel as nib
 import os
 
+def apply_window(hu_data, window_width, window_level):
+    """
+    Apply CT windowing to HU data (without normalization)
+    
+    Normalization to [-1, 1] should be done AFTER resizing
+    
+    Args:
+        hu_data: CT data in Hounsfield Units
+        window_width: Window width (WW)
+        window_level: Window level (WL)
+    
+    Returns:
+        Windowed data in [0, 255] uint8
+    """
+    lower = window_level - window_width / 2
+    upper = window_level + window_width / 2
+    windowed = np.clip(hu_data, lower, upper)
+    # Normalize to [0, 255] for resizing
+    normalized = ((windowed - lower) / (upper - lower) * 255).astype(np.uint8)
+    return normalized
+
 def preprocess_ct_for_medgemma(nifti_path, use_all_slices=True):
     """
-    Preprocess complete CT scan for MedGemma 1.5 4B
+    Preprocess CT scan for MedGemma 1.5 4B using multi-window approach
     
-    MedGemma 1.5 4B supports 128K context (can handle ~500 images at 256 tokens each)
-    Processes ALL slices from CT-RATE scans (~251 slices = ~64K tokens)
+    MedGemma uses 3-channel RGB images with different window settings:
+    - Channel 0 (Red): Bone and lung window (WW: 2250, WL: -100)
+    - Channel 1 (Green): Soft tissue window (WW: 350, WL: 40)
+    - Channel 2 (Blue): Brain window (WW: 80, WL: 40)
+    
+    All pixel values normalized to [-1, 1] as per MedGemma spec (Section 2.2.1)
     
     Args:
         nifti_path: Path to NIfTI CT scan
         use_all_slices: If True, processes all slices; if False, uses 32 evenly-spaced
     
     Returns:
-        List of PIL Images (grayscale, 896x896)
+        List of PIL Images (RGB, 896x896, converted from [-1,1] to [0,255])
     """
     print(f"Loading CT scan from: {nifti_path}")
     
@@ -31,10 +56,21 @@ def preprocess_ct_for_medgemma(nifti_path, use_all_slices=True):
     nifti = nib.load(nifti_path)
     data = nifti.get_fdata()
     print(f"Original CT shape: {data.shape}")
+    print(f"Raw data range: [{data.min():.1f}, {data.max():.1f}]")
     
-    # CT-RATE specific: Convert to HU
-    # CT-RATE stores values in [0, 4095] range
-    hu_data = (data / 4095.0) * 2000 - 1000
+    # Auto-detect if data is already in HU or needs conversion
+    if data.min() >= 0 and data.max() > 2000:
+        # Data appears to be in scanner units [0, 4095] - needs conversion
+        print("Detected scanner units [0, 4095] - converting to HU...")
+        hu_data = (data / 4095.0) * 2000 - 1000
+    else:
+        # Data already appears to be in HU units
+        print("Data appears to be in HU units already - no conversion needed")
+        hu_data = data
+    
+    # Clip to [-1000, 1000] as per CT-RATE paper (Section 2.1.2)
+    hu_data = np.clip(hu_data, -1000, 1000)
+    print(f"HU range after clipping: [{hu_data.min():.1f}, {hu_data.max():.1f}]")
     
     # Process ALL slices or subsample
     D = hu_data.shape[2]
@@ -45,32 +81,39 @@ def preprocess_ct_for_medgemma(nifti_path, use_all_slices=True):
         slice_indices = np.linspace(0, D - 1, 32, dtype=int)
         print(f"Processing 32 evenly-spaced slices from {D} total")
     
-    # Window to [-1000, 1000] HU and normalize to [0, 255]
-    hu_data = np.clip(hu_data, -1000, 1000)
-    normalized = ((hu_data + 1000) / 2000 * 255).astype(np.uint8)
-    
-    # Extract slices and convert to PIL Images
+    # Extract slices and convert to multi-window RGB
     images = []
     from scipy.ndimage import zoom
     
     for i, idx in enumerate(slice_indices):
-        slice_2d = normalized[:, :, idx]
+        slice_hu = hu_data[:, :, idx]
         
-        # Resize to 896x896 (MedGemma's expected resolution)
-        h, w = slice_2d.shape
-        zoom_factors = (896 / h, 896 / w)
-        resized = zoom(slice_2d, zoom_factors, order=1)
+        # Apply three different window settings (MedGemma approach)
+        # Returns values in [0, 255] uint8 for resizing
+        # Channel 0 (Red): Bone and lung window
+        bone_lung = apply_window(slice_hu, window_width=2250, window_level=-100)
+        # Channel 1 (Green): Soft tissue window
+        soft_tissue = apply_window(slice_hu, window_width=350, window_level=40)
+        # Channel 2 (Blue): Brain window
+        brain = apply_window(slice_hu, window_width=80, window_level=40)
         
-        # Convert to PIL Image (grayscale)
-        # MedGemma will handle conversion to RGB internally
-        pil_img = Image.fromarray(resized.astype(np.uint8), mode='L')
-        images.append(pil_img)
+        # Stack into RGB image (values in [0, 255] uint8)
+        rgb_slice = np.stack([bone_lung, soft_tissue, brain], axis=-1)
+        
+        # Resize to 896x896 BEFORE normalization (correct order)
+        pil_img = Image.fromarray(rgb_slice, mode='RGB')
+        resized_pil = pil_img.resize((896, 896), Image.Resampling.LANCZOS)
+        
+        # Processor will handle normalization to [-1, 1] for model input
+        images.append(resized_pil)
         
         # Progress indicator
         if (i + 1) % 50 == 0 or (i + 1) == len(slice_indices):
-            print(f"Processed {i + 1}/{len(slice_indices)} slices...")
+            print(f"Processed {i + 1}/{len(slice_indices)} slices with multi-window RGB...")
     
-    print(f"✓ Preprocessed {len(images)} slices to 896×896 resolution")
+    print(f"✓ Preprocessed {len(images)} slices to 896×896 RGB (3-window)")
+    print(f"  Windows: Bone/Lung (R), Soft Tissue (G), Brain (B)")
+    print(f"  Windowed to [0, 255], resized, processor will normalize to [-1, 1]")
     print(f"  Estimated tokens: {len(images) * 256:,}")
     return images
 
@@ -121,10 +164,18 @@ def main():
         content.append({"type": "image", "image": img})
     
     # Prompt for comprehensive report
-    content.append({
-        "type": "text", 
-        "text": f"These are {len(ct_images)} sequential axial slices from a complete chest CT scan, ordered from superior to inferior. Generate a comprehensive radiology report with FINDINGS and IMPRESSION sections."
-    })
+    # content.append({
+    #     "type": "text", 
+    #     "text": f"These are {len(ct_images)} sequential axial slices from a complete chest CT scan, ordered from superior to inferior. Generate a comprehensive radiology report with FINDINGS and IMPRESSION sections in German"
+    # })
+    
+    # Prompt for comprehensive report
+    prompt_text = f"Clinical indication: Evaluation of chest CT findings:"
+
+    content = []
+    for img in ct_images:
+        content.append({"type": "image", "image": img})
+    content.append({"type": "text", "text": prompt_text})
     
     messages = [{"role": "user", "content": content}]
     
@@ -155,13 +206,6 @@ def main():
     print("GENERATED RADIOLOGY REPORT")
     print("=" * 80)
     print(response)
-    print("=" * 80)
-    
-    print("\n" + "=" * 80)
-    print("GROUND TRUTH (valid_1_a_1)")
-    print("=" * 80)
-    print("FINDINGS:")
-    print("A few millimetric nonspecific nodules and mild recessions in right lung")
     print("=" * 80)
 
 if __name__ == "__main__":
