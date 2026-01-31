@@ -1,0 +1,8 @@
+work_dirs/
+*.pyc
+__pycache__/
+.ipynb_checkpoints/
+*.npy
+*.nii.gz
+*.log
+.cache/
