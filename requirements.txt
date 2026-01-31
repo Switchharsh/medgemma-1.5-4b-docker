@@ -1,5 +1,8 @@
 torch>=2.0.0
 torchvision>=0.15.0
-transformers>=4.40.0
+transformers>=4.50.0
 accelerate>=0.20.0
 sentencepiece>=0.1.99
+nibabel>=5.0.0
+scipy>=1.10.0
+pillow>=9.0.0
